@@ -1,5 +1,5 @@
 import sys, json, time, uuid, os, requests, urllib3, datetime
-import math, queue, logging
+import math, queue, logging, base64
 from email.utils import parsedate_to_datetime
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import CallbackAPIVersion
@@ -49,6 +49,23 @@ def failure_reason(exc):
     if isinstance(exc, RuntimeError):
         return "cloud request paused or rate limited"
     return type(exc).__name__
+
+
+def token_expiry(token):
+    """Return a JWT's exp claim as a Unix time, or None if it cannot be read.
+
+    Only the unsigned payload is decoded to schedule a refresh; the token is
+    never trusted or logged here.
+    """
+    try:
+        payload = str(token).split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp")
+    except (IndexError, ValueError, TypeError, AttributeError):
+        return None
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
+        return None
+    return float(exp)
 
 
 def error_mask(value):
@@ -105,6 +122,18 @@ class MyThermowattBridge:
     BASE_URL = "https://myapp-connectivity.com/api/v1"
     POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "300"))
     STATUS_LOG_INTERVAL = 300   # 5 minutes
+    TOKEN_REFRESH_MARGIN = 120  # refresh this many seconds before the access token expires
+    # WaterHeaterSts bit 0x40 coincided with implausible T_Avg dips (e.g. 25 °C on a
+    # 45 °C tank) during hot-water draws on firmware 07.00.09.06. Inferred, not documented.
+    UNSETTLED_FLAG = 0x40
+    SETTLED_HOLD_SECONDS = 900  # hold the last settled reading at most this long
+    # Topics published by earlier bridge versions that current versions no longer use.
+    LEGACY_DISCOVERY_TOPICS = (
+        "homeassistant/binary_sensor/{serial}/heating/config",
+        "homeassistant/sensor/{serial}_energy_today/config",
+        "homeassistant/sensor/{serial}_energy_month/config",
+        "homeassistant/sensor/{serial}_energy_total/config",
+    )
 
     def __init__(self):
         self.config = self._load_config()
@@ -129,6 +158,7 @@ class MyThermowattBridge:
         self._availability_state = {}
         self._unavailable_since = {}
         self._device_error_state = {}
+        self._settled_temperature = {}
         self.mqtt_client.will_set("thermowatt/bridge/availability", "offline", retain=True)
         self.mqtt_client.on_connect = self.on_connect
 
@@ -228,8 +258,12 @@ class MyThermowattBridge:
         name = self.config.get("devices", {}).get(serial, {}).get("name", "Boiler")
         return f"{str(name).replace(chr(10), ' ').replace(chr(13), ' ')} ({serial})"
 
-    def _send_request(self, method, endpoint, serial=None, auth=False, **kwargs):
-        """Log each HTTP attempt, including auth retries, without request/response bodies."""
+    def _send_request(self, method, endpoint, serial=None, auth=False, expected=(), **kwargs):
+        """Log each HTTP attempt, including auth retries, without request/response bodies.
+
+        Statuses in ``expected`` are handled by the caller (e.g. a 401 that triggers a
+        token refresh) and are logged at INFO rather than WARNING.
+        """
         started = time.monotonic()
         status = "none"
         reason = "transport error"
@@ -242,8 +276,12 @@ class MyThermowattBridge:
                 response = self.session.request(method, f"{self.BASE_URL}{endpoint}",
                                                 verify=False, **kwargs)
             status = response.status_code
-            reason = "response received" if status < 400 else "HTTP error"
-            level = logging.INFO if status < 400 else logging.WARNING
+            if status in expected:
+                reason = "access token expired; refreshing" if status == 401 else "handled by caller"
+                level = logging.INFO
+            else:
+                reason = "response received" if status < 400 else "HTTP error"
+                level = logging.INFO if status < 400 else logging.WARNING
             return response
         except Exception as exc:
             reason = failure_reason(exc)
@@ -293,7 +331,9 @@ class MyThermowattBridge:
                 ]
                 config.pop("availability_topic")
                 config["availability_mode"] = "all"
-                config["value_template"] = "{{ value_json.next_retry or '' }}"
+                # 'None' is MQTT's explicit "no value"; an empty string is rejected by
+                # timestamp sensors and logged by Home Assistant on every heartbeat.
+                config["value_template"] = "{{ value_json.next_retry or 'None' }}"
             self.mqtt_client.publish(f"homeassistant/sensor/thermowatt_bridge_{key}/config",
                                      json.dumps(config), retain=True)
 
@@ -346,16 +386,34 @@ class MyThermowattBridge:
             raise ValueError("Cloud returned an unsuccessful or malformed response")
         return body
 
+    def _refresh_if_expiring(self):
+        """Renew the access token shortly before it expires instead of waiting for a 401."""
+        if not self.config.get("refresh_token"):
+            return
+        expires = token_expiry(self.config.get("access_token"))
+        if expires is None or time.time() < expires - self.TOKEN_REFRESH_MARGIN:
+            return
+        try:
+            self.refresh_session()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            # Fall back to the reactive 401 path with the current token.
+            LOGGER.info("[AUTH] Early token refresh failed: %s", failure_reason(exc))
+
     def request(self, method, endpoint, serial=None, **kwargs):
         # All requests run on the main thread; MQTT callbacks only enqueue commands.
         if time.time() < self.config.get("blocked_until", 0):
             raise RuntimeError("Cloud requests paused after rate limiting")
+        self._refresh_if_expiring()
         self._reset_headers()
         if serial:
             self.session.headers["seriale"] = serial
         kwargs.setdefault("timeout", (10, 30))
-        response = self._send_request(method, endpoint, serial=serial, **kwargs)
-        if response.status_code == 401 and self.refresh_session():
+        can_refresh = bool(self.config.get("refresh_token"))
+        response = self._send_request(method, endpoint, serial=serial,
+                                      expected=(401,) if can_refresh else (), **kwargs)
+        if response.status_code == 401 and can_refresh and self.refresh_session():
             self._reset_headers()
             if serial:
                 self.session.headers["seriale"] = serial
@@ -420,7 +478,18 @@ class MyThermowattBridge:
         if entity_category: cfg["entity_category"] = entity_category
         self._pub(f"homeassistant/binary_sensor/{serial}_{sensor_id}/config", cfg)
 
+    def clear_legacy_discovery(self, serial):
+        """Remove retained discovery configs that older versions left on the broker.
+
+        An empty retained payload deletes the retained message. Home Assistant removes
+        any entity created from that topic (the energy stubs) and ignores topics that
+        never produced one (the legacy heating config, whose template was invalid).
+        """
+        for topic in self.LEGACY_DISCOVERY_TOPICS:
+            self.mqtt_client.publish(topic.format(serial=serial), "", retain=True)
+
     def publish_discovery(self, serial, name):
+        self.clear_legacy_discovery(serial)
         # ── Water Heater entity ───────────────────────────────────────────────
         self._pub(f"homeassistant/water_heater/{serial}/config", {
             "unique_id": f"thermowatt_{serial}_v314",
@@ -430,14 +499,20 @@ class MyThermowattBridge:
             "max_temp": 75,
             "optimistic": False,
             "current_temperature_topic": f"P/{serial}/STATUS",
-            "current_temperature_template": "{{ value_json.result.T_Avg | float }}",
+            # T_Avg_settled holds the last stable reading while the unsettled flag is set;
+            # older retained payloads without it fall back to the raw T_Avg.
+            "current_temperature_template":
+                "{{ (value_json.result.T_Avg_settled | default(value_json.result.T_Avg)) | float }}",
             "temperature_state_topic": f"P/{serial}/STATUS",
             "temperature_state_template": "{{ value_json.result.T_SetPoint | float }}",
             "temperature_command_topic": f"P/{serial}/CMD/TEMP",
             "mode_state_topic": f"P/{serial}/STATUS",
             "mode_state_template": (
                 "{% set cmd = value_json.result.Cmd | default(0) | int %}"
-                "{% if cmd == 9 %}Manual"
+                # Cmd 8 is reported while Manual heating is held by the device's
+                # protective pause (observed with NonVolatileErrors bit 0x02); the
+                # heater returns to 9 by itself, so it is still Manual, not Off.
+                "{% if cmd in (8, 9) %}Manual"
                 "{% elif cmd == 3 %}Eco"
                 "{% elif cmd == 17 %}Auto"
                 "{% elif cmd == 65 %}Holiday"
@@ -459,6 +534,23 @@ class MyThermowattBridge:
             "{{ value_json.result.heating }}",
             device_class="heat",
             icon="mdi:fire"
+        )
+
+        # ── Heating held by the device (Cmd 8) ────────────────────────────────
+        self._pub_binary(
+            serial, name,
+            "heating_paused", "Heating Paused",
+            "{{ value_json.result.heating_paused | default(none) }}",
+            icon="mdi:pause-circle-outline"
+        )
+
+        # ── Temperature reading unsettled (WaterHeaterSts bit 0x40) ───────────
+        self._pub_binary(
+            serial, name,
+            "temperature_unsettled", "Temperature Unsettled",
+            "{{ value_json.result.temperature_unsettled | default(none) }}",
+            icon="mdi:thermometer-alert",
+            entity_category="diagnostic"
         )
 
         # ── Anti-Legionella cycle active ──────────────────────────────────────
@@ -559,40 +651,8 @@ class MyThermowattBridge:
             entity_category="diagnostic"
         )
 
-        # ── Energy sensors (stubbed — pending /stats endpoint investigation) ──
-        # TODO: The /stats endpoint returns {"success":false,"error":"Wrong mode"}
-        # regardless of query parameters tried (mode, period, type — both string
-        # and numeric values, GET only — POST returns 405). Italian-language
-        # parameter names and date-range variants were also tried without success.
-        # These sensors are pre-registered so they appear in HA once the endpoint
-        # is understood. They will show as unavailable until poll_stats() is
-        # implemented. See: https://github.com/echoztrip/ha-thermowatt-heater/issues
-        self._pub_sensor(
-            serial, name,
-            "energy_today", "Energy Today",
-            "{{ value_json.energy_today | default(0) | float }}",
-            device_class="energy", unit="kWh",
-            icon="mdi:lightning-bolt",
-            # Uses a separate topic fed by poll_stats() rather than the STATUS topic
-        )
-        # Override state_topic for energy sensors to use a dedicated topic
-        for sensor_id, sensor_name in [
-            ("energy_today",   "Energy Today"),
-            ("energy_month",   "Energy This Month"),
-            ("energy_total",   "Energy Total"),
-        ]:
-            cfg = {
-                "unique_id": f"thermowatt_{serial}_{sensor_id}",
-                "name": f"{name} {sensor_name}",
-                "state_topic": f"P/{serial}/ENERGY",
-                "value_template": f"{{{{ value_json.{sensor_id} | default(0) | float }}}}",
-                "device_class": "energy",
-                "unit_of_measurement": "kWh",
-                "state_class": "total_increasing",
-                "icon": "mdi:lightning-bolt",
-                "device": self._device_block(serial, name)
-            }
-            self._pub(f"homeassistant/sensor/{serial}_{sensor_id}/config", cfg)
+        # Energy sensors are not published until poll_stats() works: the stubs were
+        # permanently unavailable. clear_legacy_discovery() removes the old ones.
 
     # -------------------------------------------------------------------------
     # Commands (HA → API)
@@ -644,6 +704,21 @@ class MyThermowattBridge:
             self.availability(serial, False)
             LOGGER.warning("[CMD] %s: failed: %s", self._device_label(serial), failure_reason(exc))
 
+    def _settled_reading(self, serial, raw, unsettled):
+        """Hold the last stable T_Avg for a limited time while the device flags it unsettled.
+
+        The raw T_Avg is always published unchanged; only T_Avg_settled is held.
+        """
+        now = time.monotonic()
+        held = self._settled_temperature.get(serial)
+        if unsettled and held and now - held[1] <= self.SETTLED_HOLD_SECONDS:
+            settled = held[0]
+        else:
+            settled = raw
+            if not unsettled:
+                self._settled_temperature[serial] = (raw, now)
+        return {"temperature_unsettled": unsettled, "T_Avg_settled": settled}
+
     def poll_status(self, serial):
         try:
             status = self.request("GET", "/status", serial=serial).json()
@@ -654,8 +729,12 @@ class MyThermowattBridge:
             for key in ("T_Avg", "T_SetPoint", "Cmd", "WaterHeaterSts"):
                 if isinstance(result.get(key), bool) or not math.isfinite(float(result[key])):
                     raise ValueError(f"Invalid {key}")
-            result["heating"] = bool(int(result["WaterHeaterSts"]) & 1)
-            result["anti_legionella_active"] = bool(int(result["WaterHeaterSts"]) & 0x08)
+            flags = int(result["WaterHeaterSts"])
+            result["heating"] = bool(flags & 1)
+            result["anti_legionella_active"] = bool(flags & 0x08)
+            result["heating_paused"] = int(float(result["Cmd"])) == 8
+            result.update(self._settled_reading(serial, result["T_Avg"],
+                                                bool(flags & self.UNSETTLED_FLAG)))
             result.update(device_error_diagnostics(result))
             error_state = (result['device_error_status'],
                            error_mask(result.get('NonVolatileErrors')),
@@ -715,7 +794,8 @@ class MyThermowattBridge:
 
         Once the correct call is known, publish results to P/{serial}/ENERGY
         as JSON: {"energy_today": x, "energy_month": y, "energy_total": z}
-        The HA sensor discovery configs are already registered in publish_discovery().
+        and add discovery for those sensors in publish_discovery() (removing their
+        topics from LEGACY_DISCOVERY_TOPICS).
         """
         # TODO: implement once /stats endpoint behaviour is understood
         pass
