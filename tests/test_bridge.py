@@ -238,7 +238,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_discovery_keeps_identity_and_templates_compile(self):
         self.b.publish_discovery('fixture_a', 'Fixture A')
-        configs = {c.args[0]: json.loads(c.args[1]) for c in self.publications('/config')}
+        configs = {c.args[0]: json.loads(c.args[1]) for c in self.publications('/config') if c.args[1]}
         heater = configs['homeassistant/water_heater/fixture_a/config']
         self.assertEqual(heater['unique_id'], 'thermowatt_fixture_a_v314')
         self.assertFalse(heater['optimistic'])
@@ -272,7 +272,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_sanitation_cycle_is_independent_of_mode_and_heating(self):
         self.b.publish_discovery('fixture_a', 'Fixture A')
-        configs = {c.args[0]: json.loads(c.args[1]) for c in self.publications('/config')}
+        configs = {c.args[0]: json.loads(c.args[1]) for c in self.publications('/config') if c.args[1]}
         cycle = configs['homeassistant/binary_sensor/fixture_a_legionella/config']
         self.assertEqual(cycle['unique_id'], 'thermowatt_fixture_a_legionella')
         env = jinja2.Environment()
@@ -389,7 +389,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_error_diagnostics_discovery_uses_existing_status_topic(self):
         self.b.publish_discovery('fixture_a', 'Fixture A')
-        configs = [json.loads(c.args[1]) for c in self.publications('/config')]
+        configs = [json.loads(c.args[1]) for c in self.publications('/config') if c.args[1]]
         for suffix in ('device_error_status', 'device_error_message'):
             config = next(c for c in configs if c['unique_id'].endswith(suffix))
             self.assertEqual(config['state_topic'], 'P/fixture_a/STATUS')
@@ -414,7 +414,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_diagnostics_are_available_independently_of_cloud_availability(self):
         self.b.publish_bridge_discovery()
-        configs = [json.loads(c.args[1]) for c in self.publications('/config')]
+        configs = [json.loads(c.args[1]) for c in self.publications('/config') if c.args[1]]
         self.assertEqual(len(configs), 4)
         for config in configs:
             self.assertNotIn('P/fixture_a/availability', json.dumps(config))
@@ -451,6 +451,131 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(len(self.publications('/STATUS')), count)
                 self.assertEqual(set(self.b.config['devices']),
                                  {device['seriale'] for device in devices})
+
+    # ── 1.3.7 regressions ──────────────────────────────────────────────────
+
+    @staticmethod
+    def jwt(exp):
+        import base64
+        encode = lambda data: base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip('=')
+        return f"{encode({'alg': 'none'})}.{encode({'exp': exp})}.sig"
+
+    def test_token_expiry_reads_exp_and_rejects_garbage(self):
+        self.assertEqual(bridge.token_expiry(self.jwt(1234)), 1234.0)
+        for bad in (None, '', 'opaque-token', 'a.b.c', self.jwt('soon'), self.jwt(True)):
+            with self.subTest(bad=bad):
+                self.assertIsNone(bridge.token_expiry(bad))
+
+    def test_token_refreshed_before_expiry_without_a_401(self):
+        self.b.config.update(access_token=self.jwt(bridge.time.time() + 30), refresh_token='r')
+        self.b.session.post.return_value = response({'result': {
+            'accessToken': self.jwt(bridge.time.time() + 1800), 'refreshToken': 'r2'}})
+        self.b.session.request.return_value = response(self.valid())
+        with self.assertLogs(bridge.LOGGER, level='INFO') as logs:
+            self.assertTrue(self.b.poll_status('fixture_a'))
+        self.assertEqual(self.b.session.post.call_count, 1)
+        self.assertEqual(self.b.session.request.call_count, 1)
+        self.assertFalse([line for line in logs.output if line.startswith('WARNING') and '[HTTP]' in line])
+
+    def test_valid_token_is_not_refreshed_early(self):
+        self.b.config.update(access_token=self.jwt(bridge.time.time() + 1800), refresh_token='r')
+        self.b.session.request.return_value = response(self.valid())
+        self.assertTrue(self.b.poll_status('fixture_a'))
+        self.b.session.post.assert_not_called()
+
+    def test_expected_401_with_successful_refresh_is_not_a_warning(self):
+        self.b.session.request.side_effect = [response({}, 401), response(self.valid())]
+        self.b.session.post.return_value = response({'result': {
+            'accessToken': 'opaque', 'refreshToken': 'r2'}})
+        self.b.config['refresh_token'] = 'r'
+        with self.assertLogs(bridge.LOGGER, level='INFO') as logs:
+            self.assertTrue(self.b.poll_status('fixture_a'))
+        self.assertIn('status=401', '\n'.join(logs.output))
+        self.assertIn('access token expired; refreshing', '\n'.join(logs.output))
+        self.assertFalse([line for line in logs.output if line.startswith('WARNING') and '[HTTP]' in line])
+
+    def test_next_retry_template_never_renders_empty_string(self):
+        self.b.publish_bridge_discovery()
+        retry = next(json.loads(c.args[1]) for c in self.publications('/config')
+                     if 'next_retry' in c.args[0])
+        template = jinja2.Environment().from_string(retry['value_template'])
+        self.assertEqual(template.render(value_json={'next_retry': None}), 'None')
+        stamp = '2026-01-01T00:00:00+00:00'
+        self.assertEqual(template.render(value_json={'next_retry': stamp}), stamp)
+
+    def test_protective_pause_command_shows_manual_and_paused(self):
+        self.b.publish_discovery('fixture_a', 'Fixture A')
+        configs = {c.args[0]: json.loads(c.args[1]) for c in self.publications('/config') if c.args[1]}
+        env = jinja2.Environment()
+        mode = env.from_string(configs['homeassistant/water_heater/fixture_a/config']['mode_state_template'])
+        paused = configs['homeassistant/binary_sensor/fixture_a_heating_paused/config']
+        paused_template = env.from_string(paused['value_template'])
+        for cmd, expected_mode, is_paused in (('8', 'Manual', True), ('9', 'Manual', False),
+                                              ('16', 'Off', False), ('17', 'Auto', False)):
+            with self.subTest(cmd=cmd):
+                body = self.valid()
+                body['result']['Cmd'] = cmd
+                self.b.session.request.return_value = response(body)
+                self.assertTrue(self.b.poll_status('fixture_a'))
+                published = json.loads(self.publications('/STATUS')[-1].args[1])
+                self.assertEqual(published['result']['Cmd'], cmd)
+                self.assertEqual(mode.render(value_json=published), expected_mode)
+                self.assertIs(published['result']['heating_paused'], is_paused)
+                self.assertEqual(paused_template.render(value_json=published),
+                                 paused['payload_on'] if is_paused else paused['payload_off'])
+        self.assertEqual(paused_template.render(value_json=self.valid()), 'None')
+
+    def status_with(self, temperature, flags):
+        body = self.valid()
+        body['result'].update(T_Avg=temperature, WaterHeaterSts=str(flags))
+        self.b.session.request.return_value = response(body)
+        self.assertTrue(self.b.poll_status('fixture_a'))
+        return json.loads(self.publications('/STATUS')[-1].args[1])
+
+    def test_unsettled_reading_holds_last_stable_temperature_and_keeps_raw(self):
+        self.b.publish_discovery('fixture_a', 'Fixture A')
+        heater = json.loads(self.publications('/water_heater/fixture_a/config')[-1].args[1])
+        current = jinja2.Environment().from_string(heater['current_temperature_template'])
+        with patch.object(bridge.time, 'monotonic', return_value=1000):
+            stable = self.status_with('45', 33)
+        self.assertEqual(current.render(value_json=stable), '45.0')
+        self.assertFalse(stable['result']['temperature_unsettled'])
+        with patch.object(bridge.time, 'monotonic', return_value=1300):
+            dip = self.status_with('25', 97)
+        self.assertEqual(dip['result']['T_Avg'], '25')
+        self.assertTrue(dip['result']['temperature_unsettled'])
+        self.assertEqual(current.render(value_json=dip), '45.0')
+        with patch.object(bridge.time, 'monotonic', return_value=1600):
+            recovered = self.status_with('39', 33)
+        self.assertEqual(current.render(value_json=recovered), '39.0')
+        # Pre-upgrade retained payloads still render the raw reading.
+        self.assertEqual(current.render(value_json=self.valid()), '43.3')
+
+    def test_unsettled_hold_expires_and_needs_a_prior_stable_reading(self):
+        with patch.object(bridge.time, 'monotonic', return_value=0):
+            self.assertEqual(self.status_with('25', 96)['result']['T_Avg_settled'], '25')
+            self.status_with('50', 32)
+        with patch.object(bridge.time, 'monotonic', return_value=bridge.MyThermowattBridge.SETTLED_HOLD_SECONDS + 1):
+            self.assertEqual(self.status_with('30', 96)['result']['T_Avg_settled'], '30')
+
+    def test_legacy_and_stub_discovery_topics_are_cleared_not_published(self):
+        self.b.publish_discovery('fixture_a', 'Fixture A')
+        calls = self.b.mqtt_client.publish.call_args_list
+        cleared = {c.args[0] for c in calls if c.args[1] == ''}
+        self.assertEqual(cleared, {
+            'homeassistant/binary_sensor/fixture_a/heating/config',
+            'homeassistant/sensor/fixture_a_energy_today/config',
+            'homeassistant/sensor/fixture_a_energy_month/config',
+            'homeassistant/sensor/fixture_a_energy_total/config',
+        })
+        for call in calls:
+            if call.args[0] in cleared:
+                self.assertTrue(call.kwargs.get('retain'))
+        published = [c.args[0] for c in calls if c.args[1] != '']
+        self.assertFalse([t for t in published if 'energy' in t])
+        self.assertFalse([json.loads(c.args[1]) for c in calls
+                          if c.args[1] and 'state_topic' in json.loads(c.args[1])
+                          and json.loads(c.args[1])['state_topic'].endswith('/ENERGY')])
 
     def test_main_loop_quota_error_stops_remaining_device_requests(self):
         self.b.login = MagicMock()

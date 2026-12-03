@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.7
+
+- Show the heater as Manual, with a new Heating Paused sensor, while the device holds heating in its protective pause instead of reporting Off.
+- Hold the last stable tank temperature for up to 15 minutes while the device flags the reading as unsettled during hot-water draws; raw T_Avg is still published, with a Temperature Unsettled diagnostic.
+- Refresh the cloud access token before it expires and log an expected token-expiry 401 as info, not a warning.
+- Stop Home Assistant logging an invalid empty state for the Next Cloud Retry sensor every minute.
+- Remove stale discovery left by older versions, including the invalid legacy heating template and the never-working energy sensor stubs.
+
 ## 1.3.6
 
 - Add readable device-error status and explanation sensors using the existing status poll.
