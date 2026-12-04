@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.8
+
+- Fix setpoint changes from Home Assistant's water heater dialog being rejected: its 0.5 degree steps are now rounded to a whole degree in the direction pressed, so each tap moves the setpoint by 1.
+- Keep the heater available when a command fails; the bridge now re-polls the real status straight away instead of showing the heater as unavailable until the next poll.
+
 ## 1.3.7
 
 - Show the heater as Manual, with a new Heating Paused sensor, while the device holds heating in its protective pause instead of reporting Off.
