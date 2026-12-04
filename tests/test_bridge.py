@@ -204,8 +204,10 @@ class BridgeTests(unittest.TestCase):
         self.b.session.request.return_value = response({'success': False, 'error': 'Wrong mode'})
         self.b.process_command('fixture_a', 'TEMP', '55')
         self.assertEqual(self.b.config['devices']['fixture_a']['last_setpoint'], 60)
-        self.assertFalse(self.b.pending_commands)
         self.assertFalse(self.publications('/STATUS'))
+        # The real state is re-polled at once, without marking the heater unavailable.
+        self.assertLessEqual(self.b.pending_commands['fixture_a'], bridge.time.time())
+        self.assertFalse(self.publications('/availability'))
 
     def test_accepted_command_waits_for_real_status(self):
         self.b.session.request.return_value = response({'success': True})
@@ -217,10 +219,23 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.b.session.request.call_count, 1)
 
     def test_invalid_commands_do_not_reach_cloud(self):
-        for payload in ('nan', 'inf', '19', '76', '55.5', 'garbage'):
+        for payload in ('nan', 'inf', '-inf', '19', '76', '75.5', '19.5', 'garbage'):
             self.b.process_command('fixture_a', 'TEMP', payload)
         self.b.process_command('fixture_a', 'MODE', 'unsupported')
         self.b.session.request.assert_not_called()
+        self.assertFalse(self.publications('/availability'))
+        self.assertIn('fixture_a', self.b.pending_commands)
+
+    def test_half_degree_steps_move_setpoint_in_pressed_direction(self):
+        self.b.session.request.return_value = response({'success': True})
+        # last_setpoint starts at 60: the dialog's +0.5 and -0.5 taps.
+        for payload, expected in (('60.5', 61), ('60.5', 60), ('59.5', 59), ('62.0', 62)):
+            self.b.process_command('fixture_a', 'TEMP', payload)
+            self.assertEqual(self.b.session.request.call_args.kwargs['json'], {'T_SetPoint': expected})
+            self.assertEqual(self.b.config['devices']['fixture_a']['last_setpoint'], expected)
+        # With no known setpoint a half step rounds up.
+        self.b.process_command('fixture_b', 'TEMP', '50.5')
+        self.assertEqual(self.b.session.request.call_args.kwargs['json'], {'T_SetPoint': 51})
 
     def test_mqtt_callback_queues_without_cloud_io_and_rejects_retained(self):
         msg = SimpleNamespace(topic='P/fixture_a/CMD/TEMP', payload=b'55', retain=True)

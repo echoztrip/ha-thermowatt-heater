@@ -680,11 +680,11 @@ class MyThermowattBridge:
         device = self.config["devices"][serial]
         try:
             if command == "TEMP":
-                value = float(payload)
-                if not math.isfinite(value) or not value.is_integer() or not 20 <= value <= 75:
-                    raise ValueError("Temperature must be an integer from 20 to 75")
-                self.request("POST", "/manual", serial=serial, json={"T_SetPoint": int(value)})
-                device["last_setpoint"] = int(value)
+                value = self._whole_setpoint(float(payload), device.get("last_setpoint"))
+                if not 20 <= value <= 75:
+                    raise ValueError("Temperature must be from 20 to 75")
+                self.request("POST", "/manual", serial=serial, json={"T_SetPoint": value})
+                device["last_setpoint"] = value
             elif payload == "Manual":
                 self.request("POST", "/manual", serial=serial,
                              json={"T_SetPoint": device.get("last_setpoint", 60)})
@@ -701,8 +701,26 @@ class MyThermowattBridge:
             self.pending_commands[serial] = time.time() + 20
             LOGGER.info("[CMD] %s: accepted; waiting for a real status update", self._device_label(serial))
         except Exception as exc:
-            self.availability(serial, False)
+            # A failed command says nothing about the heater's data, so keep it available.
+            # Poll on the next loop instead, so Home Assistant shows the real setpoint again.
+            self.pending_commands[serial] = time.time()
             LOGGER.warning("[CMD] %s: failed: %s", self._device_label(serial), failure_reason(exc))
+
+    @staticmethod
+    def _whole_setpoint(value, current):
+        """Round a setpoint to a whole degree in the direction it moved.
+
+        Home Assistant's water heater dialog steps Celsius setpoints by 0.5, but the
+        heater takes whole degrees: 60 -> 60.5 must become 61 and 60 -> 59.5 must
+        become 59, so every tap moves the setpoint.
+        """
+        if not math.isfinite(value):
+            raise ValueError("Temperature must be a finite number")
+        if value.is_integer():
+            return int(value)
+        if isinstance(current, (int, float)) and not isinstance(current, bool) and value < current:
+            return math.floor(value)
+        return math.ceil(value)
 
     def _settled_reading(self, serial, raw, unsettled):
         """Hold the last stable T_Avg for a limited time while the device flags it unsettled.
